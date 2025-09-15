@@ -1,0 +1,28 @@
+[
+  {
+    "id": "my_local_db",
+    "database": {
+      "host": "host.docker.internal", # Hostname speciale per il tuo PC (host Docker)
+      "port": "5432",
+      "user": "debezium_user",       # <--- SOSTITUISCI: Utente del tuo DB locale
+      "password": "la_tua_password_sicura",  # <--- SOSTITUISCI: Password del tuo DB locale
+      "name": "nome_del_tuo_db_locale",  # <--- SOSTITUISCI: Nome del database sul tuo PC
+      "tables": ["public.clienti", "public.prodotti", "public.ordini", "public.ordini_prodotti"] # <--- PERSONALIZZA: Le tue tabelle
+    },
+    "schema_registry": "http://schema-registry:8081"
+  }
+  // Puoi aggiungere qui altre configurazioni per altri connettori/clienti se necessario:
+  // ,
+  // {
+  //   "id": "altro_sistema_erp",
+  //   "database": {
+  //     "host": "192.168.1.100",
+  //     "port": "5432",
+  //     "user": "erp_user",
+  //     "password": "erp_password",
+  //     "name": "erp_db",
+  //     "tables": ["public.products", "public.suppliers"]
+  //   },
+  //   "schema_registry": "http://schema-registry:8081"
+  // }
+]

@@ -1,0 +1,1 @@
+requests # Per fare chiamate HTTP alla REST API di Kafka Connect

@@ -1,0 +1,135 @@
+
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.1
+    container_name: zookeeper
+    restart: always # Assicura il riavvio automatico in caso di crash
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000 # Configurazione standard per Zookeeper
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: kafka
+    restart: always
+    ports:
+      - "19092:19092" # Mappa la porta Kafka per accesso dall'host (es. per strumenti esterni)
+    depends_on:
+      zookeeper:
+        condition: service_started # Kafka si avvia solo se Zookeeper è avviato
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: 'zookeeper:2181' # Connessione a Zookeeper tramite nome servizio Docker
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT # Mappa i protocolli di sicurezza
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:19092 # Indirizzi pubblicizzati: 'kafka:9092' per comunicazioni interne Docker, 'localhost:19092' per l'host
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1 # Fattore di replica per i topic interni di Kafka (per sviluppo, 1 è ok)
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1 # Idem per i log di stato delle transazioni
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0 # Evita ritardi nel riequilibrio dei consumer group all'avvio
+    healthcheck: # Controllo di salute per assicurarsi che Kafka sia pienamente operativo
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server localhost:9092 --list || exit 1"] # Comando per verificare la funzionalità
+      interval: 10s # Controlla ogni 10 secondi
+      timeout: 5s   # Timeout del controllo
+      retries: 10   # Numero di tentativi prima di dichiarare il servizio non sano
+      start_period: 30s # Tempo iniziale per l'avvio prima di iniziare i controlli di salute
+
+  schema-registry: # Gestisce e memorizza gli schemi Avro per tutti i dati in Kafka
+    image: confluentinc/cp-schema-registry:7.6.1
+    container_name: schema-registry
+    restart: always
+    ports:
+      - "8081:8081" # Porta REST API per accedere allo Schema Registry
+    depends_on:
+      kafka:
+        condition: service_healthy # Schema Registry attende che Kafka sia healthy
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry # Nome host interno del servizio
+      SCHEMA_REGISTRY_KAFKA_BROKERS: 'kafka:9092' # Connessione a Kafka
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081 # Ascolta su tutte le interfacce
+
+  connect: # Kafka Connect con Debezium preinstallato
+    image: debezium/connect:2.6 # Immagine Debezium che include Kafka Connect e i connettori Debezium
+    container_name: kafka-connect
+    restart: always
+    ports:
+      - "8083:8083" # Porta REST API per configurare i connettori
+    depends_on:
+      kafka:
+        condition: service_healthy # Connect attende che Kafka sia healthy
+      zookeeper:
+        condition: service_started # Connect dipende anche da Zookeeper per il coordinamento
+      schema-registry: # Connect dipende anche da Schema Registry per i converter Avro
+        condition: service_started
+      # Nota: Nessuna dipendenza diretta da un DB qui, perché il DB è esterno.
+    environment:
+      BOOTSTRAP_SERVERS: 'kafka:9092' # Indirizzo di Kafka per Connect
+      GROUP_ID: 1 # ID del cluster Connect (CONNECT_GROUP_ID è il prefisso corretto per le variabili)
+      # Topic interni di Kafka Connect per lo storage di configurazioni, offset e status
+      CONNECT_CONFIG_STORAGE_TOPIC: my_connect_configs
+      CONNECT_OFFSET_STORAGE_TOPIC: my_connect_offsets
+      CONNECT_STATUS_STORAGE_TOPIC: my_connect_statuses
+      # Fattori di replica per i topic interni di Connect (1 per sviluppo)
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 1
+      # Convertitori per i messaggi su Kafka: Abilitiamo Avro per robustezza e gestione schema
+      CONNECT_KEY_CONVERTER: io.confluent.connect.avro.AvroConverter
+      CONNECT_VALUE_CONVERTER: io.confluent.connect.avro.AvroConverter
+      # URL dello Schema Registry per i converter Avro
+      CONNECT_KEY_CONVERTER_SCHEMA_REGISTRY_URL: "http://schema-registry:8081"
+      CONNECT_VALUE_CONVERTER_SCHEMA_REGISTRY_URL: "http://schema-registry:8081"
+      CONNECT_REST_PORT: 8083 # Porta REST API esplicita per Kafka Connect
+      CONNECT_PLUGIN_PATH: "/kafka/connect/debezium" # Percorso dove Connect cerca i plugin dei connettori (già preinstallati nell'immagine Debezium)
+      CONNECT_LOG4J_ROOT_LOGLEVEL: INFO # Livello di logging per Kafka Connect
+
+  connector-registration-service: # NUOVO SERVIZIO: Per registrare i connettori automaticamente
+    build:
+      context: ./connector-registration # Costruisce l'immagine dalla nuova cartella
+    container_name: connector-registration-service
+    depends_on:
+      connect:
+        condition: service_healthy # Attende che Kafka Connect sia healthy e la sua API sia disponibile
+    environment:
+      CONNECTOR_CONFIG: clients_config.json # Nome del file di configurazione dei clienti
+      KCONNECT_URL: http://connect:8083/connectors # URL interno di Kafka Connect
+    restart: "no" # Si avvia, registra i connettori e poi si ferma. Utile per una registrazione "one-shot".
+
+  transformer-service: # Servizio Python dedicato alla pulizia e validazione dei dati
+    build:
+      context: ./transformer # Costruisce l'immagine dal Dockerfile nella cartella transformer
+    container_name: transformer-service
+    restart: always
+    depends_on:
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_started
+      connect:
+        condition: service_started
+    environment: # Variabili d'ambiente passate all'applicazione Transformer
+      KAFKA_BOOTSTRAP_SERVERS: 'kafka:9092'
+      SCHEMA_REGISTRY_URL: 'http://schema-registry:8081'
+      RAW_TOPIC_PREFIX: 'cdc.produzione' # Prefisso dei topic RAW da cui leggere (prodotti da Debezium)
+      CLEAN_TOPIC_PREFIX: 'cdc.produzione.cleaned' # Prefisso dei topic PULITI dove scrivere
+
+  sink-consumer: # Il consumer finale che carica i dati puliti nel Data Warehouse
+    build:
+      context: ./consumer # Costruisce l'immagine dalla cartella consumer
+    container_name: sink-consumer
+    restart: always
+    depends_on:
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_started
+      transformer-service:
+        condition: service_started
+    environment: # Variabili d'ambiente passate all'applicazione Consumer
+      KAFKA_BOOTSTRAP_SERVERS: 'kafka:9092'
+      SCHEMA_REGISTRY_URL: 'http://schema-registry:8081'
+      CONSUMER_TOPIC_PREFIX: 'cdc.produzione.cleaned'
+      # Variabili per la connessione al Data Warehouse (il tuo DB PostgreSQL locale)
+      DB_HOST: 'host.docker.internal' # Hostname speciale per il tuo PC (host Docker)
+      DB_PORT: '5432'
+      DB_NAME: 'nome_del_tuo_db_locale' # <--- SOSTITUISCI: Nome del database sul tuo PC
+      DB_USER: 'il_tuo_utente_dw'      # <--- SOSTITUISCI: Utente per il tuo DW
+      DB_PASSWORD: 'la_tua_password_dw' # <--- SOSTITUISCI: Password per il tuo DW
